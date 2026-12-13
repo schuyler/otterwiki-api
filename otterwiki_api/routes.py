@@ -2,6 +2,7 @@
 
 import base64
 import os
+import threading
 from datetime import datetime, timezone
 from urllib.parse import unquote
 
@@ -16,6 +17,14 @@ from otterwiki_api.wikilinks import normalize_target
 from otterwiki_api import api_bp, _state, get_filename, resolve_filename, get_pagename, get_author
 from otterwiki_api.frontmatter import parse_frontmatter
 from otterwiki_api.search import search_pages
+
+# GitPython's Repo (held by the otterwiki storage singleton) keeps one shared
+# `git cat-file --batch` pipe per process; concurrent iter_commits from multiple
+# request threads can deadlock it (measured 2026-12-13: a py-spy dump of a live
+# hang showed a handler blocked in Git.__get_object_header while its batch peer
+# idled at 0% CPU). Serialize the pipe-touching metadata reads so concurrent
+# calls queue instead of deadlocking; solo calls pay nothing (uncontended lock).
+_PIPE_LOCK = threading.Lock()
 
 
 def _commit_message(data, action, path):
@@ -103,7 +112,8 @@ def list_pages():
         # Get metadata (single call, reused for filter and response)
         meta = None
         try:
-            meta = storage.metadata(filename)
+            with _PIPE_LOCK:
+                meta = storage.metadata(filename)
         except Exception:
             pass
 
@@ -159,7 +169,8 @@ def get_page(path):
     last_commit = None
     rev_full = ""
     try:
-        meta = storage.metadata(filename, revision=revision)
+        with _PIPE_LOCK:
+            meta = storage.metadata(filename, revision=revision)
         rev_full = meta.get("revision-full", "")
         last_commit = {
             "revision": rev_full,
@@ -219,7 +230,8 @@ def put_page(path):
             }), 409
         if len(revision) < 7:
             return jsonify({"error": "revision must be at least 7 characters"}), 422
-        meta = storage.metadata(filename)
+        with _PIPE_LOCK:
+            meta = storage.metadata(filename)
         current_rev = meta.get("revision-full", "")
         if not current_rev.startswith(revision):
             return jsonify({
@@ -241,7 +253,8 @@ def put_page(path):
     display_path = get_pagename(filename)
     rev_full = ""
     try:
-        meta = storage.metadata(filename)
+        with _PIPE_LOCK:
+            meta = storage.metadata(filename)
         rev_full = meta.get("revision-full", "")
     except Exception:
         pass
@@ -290,7 +303,8 @@ def patch_page(path):
         return jsonify({"error": f"Page not found: {path}"}), 404
 
     # Optimistic lock: check revision matches
-    meta = storage.metadata(filename)
+    with _PIPE_LOCK:
+        meta = storage.metadata(filename)
     current_rev = meta.get("revision-full", "")
     if not current_rev.startswith(revision):
         return jsonify({
@@ -324,7 +338,8 @@ def patch_page(path):
     display_path = get_pagename(filename)
     rev_full = ""
     try:
-        new_meta = storage.metadata(filename)
+        with _PIPE_LOCK:
+            new_meta = storage.metadata(filename)
         rev_full = new_meta.get("revision-full", "")
     except Exception:
         pass
@@ -464,7 +479,8 @@ def rename_page(path):
     # 5. Get new revision
     rev_full = ""
     try:
-        meta = storage.metadata(new_filename)
+        with _PIPE_LOCK:
+            meta = storage.metadata(new_filename)
         rev_full = meta.get("revision-full", "")
     except Exception:
         pass
@@ -618,7 +634,8 @@ def list_attachments(path: str):
         mime = guess_mimetype(filepath)
         last_modified = None
         try:
-            meta = storage.metadata(filepath)
+            with _PIPE_LOCK:
+                meta = storage.metadata(filepath)
             if meta.get("datetime"):
                 last_modified = meta["datetime"].isoformat()
         except Exception:
